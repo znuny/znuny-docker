@@ -4,12 +4,26 @@ on:
   workflow_dispatch:
     inputs:
       existing_tag:
-        description: 'Existing tag (or digest SHA, e.g. sha256:...)'
+        description: 'Existing tag (or digest, e.g. sha256:..., only with a single image)'
         required: true
         default: 'latest'
       new_tag:
         description: 'New tag to apply'
         required: true
+      image:
+        description: 'Image to retag'
+        required: true
+        type: choice
+        default: 'all'
+        options:
+          - all
+          - znuny-base
+          - znuny-daemon
+          - znuny-httpd
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ${{ github.repository }}
 
 jobs:
   retag:
@@ -21,11 +35,53 @@ jobs:
         uses: imjasonh/setup-crane@v0.1
 
       - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_ACTOR: ${{ github.actor }}
         run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | crane auth login ghcr.io -u ${{ github.actor }} --password-stdin
+          echo "$GH_TOKEN" | crane auth login "$REGISTRY" -u "$GH_ACTOR" --password-stdin
 
+      # Images live at ghcr.io/<owner>/<repo>/<image>, as published by ci.yml.
+      # crane tag retags the whole manifest list, so all platforms keep the tag.
       - name: Add Tag
+        env:
+          EXISTING_TAG: ${{ inputs.existing_tag }}
+          NEW_TAG: ${{ inputs.new_tag }}
+          IMAGE_CHOICE: ${{ inputs.image }}
         run: |
-          IMAGE_PATH="ghcr.io/${{ github.repository_owner }}/${{ github.event.repository.name }}"
-          crane tag "$IMAGE_PATH:${{ inputs.existing_tag }}" "${{ inputs.new_tag }}"
+          set -euo pipefail
 
+          if [ "$IMAGE_CHOICE" = "all" ]; then
+            IMAGES="znuny-base znuny-daemon znuny-httpd"
+          else
+            IMAGES="$IMAGE_CHOICE"
+          fi
+
+          # A digest identifies one image only, so it cannot be applied to all three.
+          case "$EXISTING_TAG" in
+            sha256:*)
+              if [ "$IMAGE_CHOICE" = "all" ]; then
+                echo "::error::A digest can only be used with a single image, not 'all'."
+                exit 1
+              fi
+              SEPARATOR="@"
+              ;;
+            *)
+              SEPARATOR=":"
+              ;;
+          esac
+
+          # Check every source first, so a missing one does not leave the images half-tagged.
+          for NAME in $IMAGES; do
+            SOURCE="$REGISTRY/$IMAGE_PREFIX/$NAME$SEPARATOR$EXISTING_TAG"
+            crane digest "$SOURCE" > /dev/null || {
+              echo "::error::$SOURCE not found."
+              exit 1
+            }
+          done
+
+          for NAME in $IMAGES; do
+            SOURCE="$REGISTRY/$IMAGE_PREFIX/$NAME$SEPARATOR$EXISTING_TAG"
+            crane tag "$SOURCE" "$NEW_TAG"
+            echo "Tagged $SOURCE as $NEW_TAG"
+          done
