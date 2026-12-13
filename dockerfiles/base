@@ -13,7 +13,7 @@ FROM debian:12.13-slim
 
 LABEL org.opencontainers.image.licenses="GPL-3.0-or-later"
 
-ARG ZNUNY_VERSION=7.3.1
+ARG ZNUNY_VERSION=7.5.2
 ARG ZNUNY_USER=znuny
 ENV ZNUNY_HOME=/opt/znuny-${ZNUNY_VERSION} \
     PATH=$PATH:/opt/znuny-${ZNUNY_VERSION}/bin

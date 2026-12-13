@@ -7,9 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       znuny_version:
-        description: 'Znuny version to build (e.g. 7.3.1)'
+        description: 'Znuny version to build (e.g. 7.5.2)'
         required: true
         type: string
+      tag_latest:
+        description: 'Also tag the images as latest'
+        required: false
+        type: boolean
+        default: false
 
 env:
   REGISTRY: ghcr.io
@@ -19,29 +24,55 @@ jobs:
   prepare:
     name: Determine version
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       znuny_version: ${{ steps.version.outputs.znuny_version }}
+      tag_latest: ${{ steps.version.outputs.tag_latest }}
     steps:
+      # A manual run moves latest only when tag_latest is checked. A rel-* tag
+      # moves latest only when it is the highest release tag, so a patch release
+      # of an older line does not take latest away from a newer one.
       - name: Set version from tag or input
         id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.znuny_version }}
+          INPUT_TAG_LATEST: ${{ inputs.tag_latest }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "znuny_version=${{ inputs.znuny_version }}" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            VERSION="$INPUT_VERSION"
+            TAG_LATEST="$INPUT_TAG_LATEST"
           else
             # Convert tag rel-MAJOR_MINOR_PATCH to MAJOR.MINOR.PATCH
-            TAG="${GITHUB_REF_NAME}"
-            VERSION="${TAG#rel-}"
+            VERSION="${GITHUB_REF_NAME#rel-}"
             VERSION="${VERSION//_/.}"
-            echo "znuny_version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+            HIGHEST=$(gh api "repos/$REPOSITORY/git/matching-refs/tags/rel-" --jq '.[].ref' \
+              | sed -e 's|^refs/tags/rel-||' -e 's|_|.|g' \
+              | sort -V | tail -n 1)
+            if [ "$VERSION" = "$HIGHEST" ]; then
+              TAG_LATEST=true
+            else
+              TAG_LATEST=false
+              echo "::notice::$VERSION is not the highest release ($HIGHEST), latest is not moved."
+            fi
           fi
+
+          echo "znuny_version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag_latest=$TAG_LATEST" >> "$GITHUB_OUTPUT"
 
   shellcheck:
     name: ShellCheck
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Run ShellCheck
-        uses: ludeeus/action-shellcheck@master
+        uses: ludeeus/action-shellcheck@2.0.0
         with:
           scandir: .
           ignore_paths: .git
@@ -61,13 +92,13 @@ jobs:
           - { name: amd64, platform: linux/amd64, runner: ubuntu-latest }
           - { name: arm64, platform: linux/arm64, runner: ubuntu-24.04-arm }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -75,7 +106,7 @@ jobs:
 
       - name: Build and push znuny-base by digest
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: dockerfiles/base
@@ -90,7 +121,7 @@ jobs:
           touch "${{ runner.temp }}/digests/${digest#sha256:}"
 
       - name: Upload digest
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: digests-znuny-base-${{ matrix.arch.name }}
           path: ${{ runner.temp }}/digests/*
@@ -106,17 +137,17 @@ jobs:
       packages: write
     steps:
       - name: Download digests
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/digests
           pattern: digests-znuny-base-*
           merge-multiple: true
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -124,12 +155,20 @@ jobs:
 
       - name: Create and push manifest list
         working-directory: ${{ runner.temp }}/digests
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/znuny-base
+          VERSION: ${{ needs.prepare.outputs.znuny_version }}
+          TAG_LATEST: ${{ needs.prepare.outputs.tag_latest }}
         run: |
-          IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/znuny-base"
-          docker buildx imagetools create \
-            -t "$IMAGE:${{ needs.prepare.outputs.znuny_version }}" \
-            -t "$IMAGE:latest" \
-            $(printf "$IMAGE@sha256:%s " *)
+          TAGS=(-t "$IMAGE:$VERSION")
+          if [ "$TAG_LATEST" = "true" ]; then
+            TAGS+=(-t "$IMAGE:latest")
+          fi
+          SOURCES=()
+          for DIGEST in *; do
+            SOURCES+=("$IMAGE@sha256:$DIGEST")
+          done
+          docker buildx imagetools create "${TAGS[@]}" "${SOURCES[@]}"
 
   # The base image is passed as a named build context; it resolves to the
   # runner's platform from the manifest list published by merge-base.
@@ -149,13 +188,13 @@ jobs:
           - { name: amd64, platform: linux/amd64, runner: ubuntu-latest }
           - { name: arm64, platform: linux/arm64, runner: ubuntu-24.04-arm }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -163,7 +202,7 @@ jobs:
 
       - name: Build and push ${{ matrix.image.name }} by digest
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ${{ matrix.image.file }}
@@ -178,7 +217,7 @@ jobs:
           touch "${{ runner.temp }}/digests/${digest#sha256:}"
 
       - name: Upload digest
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: digests-${{ matrix.image.name }}-${{ matrix.arch.name }}
           path: ${{ runner.temp }}/digests/*
@@ -197,17 +236,17 @@ jobs:
         image: [znuny-daemon, znuny-httpd]
     steps:
       - name: Download digests
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/digests
           pattern: digests-${{ matrix.image }}-*
           merge-multiple: true
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -215,9 +254,17 @@ jobs:
 
       - name: Create and push manifest list
         working-directory: ${{ runner.temp }}/digests
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.image }}
+          VERSION: ${{ needs.prepare.outputs.znuny_version }}
+          TAG_LATEST: ${{ needs.prepare.outputs.tag_latest }}
         run: |
-          IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.image }}"
-          docker buildx imagetools create \
-            -t "$IMAGE:${{ needs.prepare.outputs.znuny_version }}" \
-            -t "$IMAGE:latest" \
-            $(printf "$IMAGE@sha256:%s " *)
+          TAGS=(-t "$IMAGE:$VERSION")
+          if [ "$TAG_LATEST" = "true" ]; then
+            TAGS+=(-t "$IMAGE:latest")
+          fi
+          SOURCES=()
+          for DIGEST in *; do
+            SOURCES+=("$IMAGE@sha256:$DIGEST")
+          done
+          docker buildx imagetools create "${TAGS[@]}" "${SOURCES[@]}"

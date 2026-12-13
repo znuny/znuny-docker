@@ -3,5 +3,5 @@ include:
     file: $INCLUDE_FILE
 
 variables:
-  ZNUNY_VERSION: "7.3.8"
+  ZNUNY_VERSION: "7.5.2"
   BUILDX_NO_DEFAULT_ATTESTATIONS: "1"

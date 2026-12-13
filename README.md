@@ -147,7 +147,7 @@ cp .env.example .env
 | Variable               | Default      | Purpose                          |
 |------------------------|--------------|----------------------------------|
 | `CONTAINER_REGISTRY`   | `znuny`      | Container registry prefix (see below) |
-| `ZNUNY_IMAGE_TAG`      | `latest`     | Image tag to pull (`latest`, `stable`, branch name) |
+| `ZNUNY_IMAGE_TAG`      | `latest`     | Image tag to pull (see [Image Tags](#image-tags)) |
 | `DB_HOST`              | `znuny-db`   | Database hostname                |
 | `DB_NAME`              | `znuny`      | Database name                    |
 | `DB_USER`              | `znuny`      | Database user                    |
@@ -172,11 +172,11 @@ cp .env.example .env
 
 | Argument          | Default  | Purpose                                      |
 |-------------------|----------|----------------------------------------------|
-| `ZNUNY_VERSION`   | `7.3.1`  | Znuny version to download and install        |
+| `ZNUNY_VERSION`   | `7.5.2`  | Znuny version to download and install        |
 
 Supported values for `ZNUNY_VERSION`:
 
-- Release version (e.g. `7.3.1`): downloads from `https://download.znuny.org/releases/znuny-<version>.tar.gz`
+- Release version (e.g. `7.5.2`): downloads from `https://download.znuny.org/releases/znuny-<version>.tar.gz`
 - `nightly`: downloads the latest nightly build
 - `lts-nightly`: downloads the latest LTS nightly build
 
@@ -189,7 +189,7 @@ To use pre-built images from a registry instead of building locally, set `CONTAI
 ```env
 # GitHub Container Registry
 CONTAINER_REGISTRY=ghcr.io/znuny/znuny-docker
-ZNUNY_IMAGE_TAG=stable
+ZNUNY_IMAGE_TAG=7.5.2
 ```
 
 Then start without `--build`:
@@ -204,6 +204,20 @@ To build locally instead, leave `CONTAINER_REGISTRY` at the default (`znuny`) an
 docker compose up -d --build
 ```
 
+#### Image Tags
+
+The images on `ghcr.io/znuny/znuny-docker` are published for `linux/amd64` and `linux/arm64` (from 7.5.2 on; older versions are `linux/amd64` only), with these tags:
+
+| Tag      | Example | Meaning |
+|----------|---------|---------|
+| Version  | `7.5.2` | A specific Znuny release. Always contains that version. |
+| Minor    | `7.5`   | A patch release of that minor version. Moved with `tag-image.yml` when a new patch release is published. |
+| `latest` | -       | The newest Znuny release, currently 7.5.2. Moves to the next minor or major version when it is released. |
+
+For production, pin a version tag. With `latest`, a `docker compose pull` can upgrade Znuny to a new minor or major version, including a database migration (see [Upgrading Znuny](#upgrading-znuny)).
+
+The tags `stable` and branch names only exist in the GitLab Container Registry (see [CI/CD](#cicd)).
+
 ### Building and Starting the Stack
 
 All images (base, daemon, Apache) are built automatically in the correct order:
@@ -215,7 +229,7 @@ docker compose up -d --build
 To build with a specific Znuny version, set the build arg on the base service:
 
 ```bash
-docker compose build --build-arg ZNUNY_VERSION=7.3.1 znuny-base
+docker compose build --build-arg ZNUNY_VERSION=7.5.2 znuny-base
 docker compose up -d --build
 ```
 
@@ -230,10 +244,16 @@ docker compose up -d --build
 
 When the httpd container starts, the entrypoint compares the version stored in `/persistent/version` against the version baked into the new image. If they differ, it runs `upgrade.sh` automatically before Apache starts. The daemon container waits for httpd to be healthy, so it only starts after the upgrade completes.
 
+**Back up the database before every upgrade** (see [Database Backup](#database-backup-with-mariadb-dump)). A minor or major upgrade runs the Znuny migration script, which changes the database schema.
+
+Upgrades must not skip a minor version: `upgrade.sh` stops if a minor version lies between the installed and the new version, because only the migration script of the new version is included in the image. Znuny 7.4 was never released, so 7.3.x can be upgraded to 7.5.x directly.
+
+To stay on Znuny 7.3, pin `ZNUNY_IMAGE_TAG=7.3.8` instead of `latest`.
+
 **Local build:**
 
 ```bash
-docker compose build --build-arg ZNUNY_VERSION=7.3.2 znuny-base
+docker compose build --build-arg ZNUNY_VERSION=7.5.2 znuny-base
 docker compose up -d --build
 ```
 
@@ -243,7 +263,7 @@ Set `ZNUNY_IMAGE_TAG` to the new version in `.env`:
 
 ```env
 CONTAINER_REGISTRY=ghcr.io/znuny/znuny-docker
-ZNUNY_IMAGE_TAG=7.3.2
+ZNUNY_IMAGE_TAG=7.5.2
 ```
 
 Then pull and restart:
@@ -324,14 +344,14 @@ Using environment variables from `.env`:
 
 ```bash
 source .env
-docker compose exec znuny-db mariadb-dump -u "$DB_USER" -p"$DB_USER_PASS" "$DB_NAME" > backup.sql
+docker compose exec --no-TTY znuny-db mariadb-dump -u "$DB_USER" -p"$DB_USER_PASS" "$DB_NAME" > backup.sql
 ```
 
 To create a compressed backup:
 
 ```bash
 source .env
-docker compose exec znuny-db mariadb-dump -u "$DB_USER" -p"$DB_USER_PASS" "$DB_NAME" | gzip > backup_$(date +%Y%m%d_%H%M%S).sql.gz
+docker compose exec --no-TTY znuny-db mariadb-dump -u "$DB_USER" -p"$DB_USER_PASS" "$DB_NAME" | gzip > backup_$(date +%Y%m%d_%H%M%S).sql.gz
 ```
 
 ### Restoring a Database Backup
@@ -349,6 +369,24 @@ docker compose exec znuny-db mariadb -t -u "$DB_USER" -p"$DB_USER_PASS" "$DB_NAM
 ```
 
 ## CI/CD
+
+### GitHub Actions
+
+`.github/workflows/ci.yml` builds all three images for `linux/amd64` and `linux/arm64` and pushes them to `ghcr.io/znuny/znuny-docker/znuny-{base,daemon,httpd}`. It runs on `rel-MAJOR_MINOR_PATCH` tags or manually:
+
+```bash
+gh workflow run ci.yml --repo znuny/znuny-docker --ref dev -f znuny_version=7.5.2
+```
+
+The images are always tagged with the version. `latest` is only moved when the manual run sets `-f tag_latest=true`, or when a `rel-*` tag is the highest release tag.
+
+`.github/workflows/tag-image.yml` adds a tag to existing images without rebuilding them, e.g. the minor tag `7.5` or `latest`:
+
+```bash
+gh workflow run tag-image.yml --repo znuny/znuny-docker --ref dev -f existing_tag=7.5.2 -f new_tag=7.5 -f image=all
+```
+
+### GitLab CI
 
 The `.gitlab-ci.yml` pipeline builds and pushes all three images to the GitLab Container Registry in two stages:
 
