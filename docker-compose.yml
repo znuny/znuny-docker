@@ -30,6 +30,9 @@ services:
       DB_USER_PASS: ${DB_USER_PASS:?DB_USER_PASS must be set in .env}
       ZNUNY_ADMIN_PASS: ${ZNUNY_ADMIN_PASS:?ZNUNY_ADMIN_PASS must be set in .env}
       DEFAULT_INTERFACE: ${DEFAULT_INTERFACE:-agent}
+      APACHE_MAX_REQUEST_WORKERS: ${APACHE_MAX_REQUEST_WORKERS:-8}
+      APACHE_MAX_CONNECTIONS_PER_CHILD: ${APACHE_MAX_CONNECTIONS_PER_CHILD:-1000}
+      UPGRADE_BACKUP: ${UPGRADE_BACKUP:-true}
     depends_on:
       znuny-db:
         condition: service_healthy

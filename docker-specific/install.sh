@@ -18,7 +18,7 @@ echo "Running Znuny installation..."
 # Add installation steps here
 for SQL in schema initial_insert schema-post
 do
-  mysql -h "${DB_HOST}" -u "${DB_USER}" -p"${DB_USER_PASS}" "${DB_NAME}" < "/opt/znuny/scripts/database/${SQL}.mysql.sql"
+  MYSQL_PWD="${DB_USER_PASS}" mysql -h "${DB_HOST}" -u "${DB_USER}" "${DB_NAME}" < "/opt/znuny/scripts/database/${SQL}.mysql.sql"
 done
 gosu znuny $ZNUNY_HOME/bin/znuny.Console.pl Maint::Config::Rebuild
 gosu znuny $ZNUNY_HOME/bin/znuny.Console.pl Maint::Loader::CacheGenerate

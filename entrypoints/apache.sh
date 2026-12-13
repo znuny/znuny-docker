@@ -35,21 +35,33 @@ else
 fi
 ln -sf "$PERSISTENT_CFG" "$ZNUNY_CFG"
 
+# Replace a placeholder setting in Config.pm. The value is read from the
+# environment by Perl and escaped for a single-quoted Perl string, so it may
+# contain any character (quotes, backslashes, slashes, &).
+# Usage: set_config <Setting> <placeholder value> <new value>
+set_config() {
+    CFG_KEY="$1" CFG_OLD="$2" CFG_NEW="$3" perl -pi -e '
+        BEGIN {
+            ($key, $old, $new) = @ENV{qw(CFG_KEY CFG_OLD CFG_NEW)};
+            $new =~ s/([\\\x27])/\\$1/g;
+            $from = "\$Self->{$key} = \x27$old\x27;";
+            $to   = "\$Self->{$key} = \x27$new\x27;";
+        }
+        $found += s/\Q$from\E/$to/;
+        END { $? = 1 unless $found }
+    ' "$PERSISTENT_CFG" || {
+        echo "ERROR: $1 placeholder not found in Config.pm — template may have changed" >&2
+        exit 1
+    }
+}
+
 # Configure database connection on fresh install (no version file yet)
 if [ ! -f "$VERSION_FILE" ]; then
     echo "Configuring database connection in Config.pm"
-    grep -qF "\$Self->{DatabaseHost} = '127.0.0.1';" "$PERSISTENT_CFG" \
-        || { echo "ERROR: DatabaseHost placeholder not found in Config.pm — template may have changed" >&2; exit 1; }
-    sed -i "s/\$Self->{DatabaseHost} = '127\.0\.0\.1';/\$Self->{DatabaseHost} = '$DB_HOST';/" "$PERSISTENT_CFG"
-    grep -qF "\$Self->{DatabaseUser} = 'znuny';" "$PERSISTENT_CFG" \
-        || { echo "ERROR: DatabaseUser placeholder not found in Config.pm — template may have changed" >&2; exit 1; }
-    sed -i "s/\$Self->{DatabaseUser} = 'znuny';/\$Self->{DatabaseUser} = '$DB_USER';/" "$PERSISTENT_CFG"
-    grep -qF "\$Self->{Database} = 'znuny';" "$PERSISTENT_CFG" \
-        || { echo "ERROR: Database placeholder not found in Config.pm — template may have changed" >&2; exit 1; }
-    sed -i "s/\$Self->{Database} = 'znuny';/\$Self->{Database} = '$DB_NAME';/" "$PERSISTENT_CFG"
-    grep -qF "\$Self->{DatabasePw} = 'some-pass';" "$PERSISTENT_CFG" \
-        || { echo "ERROR: DatabasePw placeholder not found in Config.pm — template may have changed" >&2; exit 1; }
-    sed -i "s/\$Self->{DatabasePw} = 'some-pass';/\$Self->{DatabasePw} = '$DB_USER_PASS';/" "$PERSISTENT_CFG"
+    set_config DatabaseHost '127.0.0.1' "$DB_HOST"
+    set_config DatabaseUser 'znuny'     "$DB_USER"
+    set_config Database     'znuny'     "$DB_NAME"
+    set_config DatabasePw   'some-pass' "$DB_USER_PASS"
 fi
 
 chown -R znuny:www-data /persistent/Config.pm
@@ -88,6 +100,28 @@ else
         fi
 
         echo "Version change detected: $INSTALLED_VERSION -> $RELEASE_VERSION ($UPDATE_TYPE update)"
+
+        # Back up the database before anything is changed. A failed backup
+        # stops the upgrade; set UPGRADE_BACKUP=false to skip it.
+        if [ "${UPGRADE_BACKUP:-true}" = "true" ]; then
+            BACKUP_DIR="/persistent/backups"
+            BACKUP_FILE="$BACKUP_DIR/${DB_NAME}-${INSTALLED_VERSION}-$(date +%Y%m%d-%H%M%S).sql.gz"
+            mkdir -p "$BACKUP_DIR"
+            chmod 700 "$BACKUP_DIR"
+            echo "Backing up database to $BACKUP_FILE"
+            if ! ( set -o pipefail
+                   MYSQL_PWD="$DB_USER_PASS" mysqldump -h "$DB_HOST" -u "$DB_USER" \
+                       --single-transaction "$DB_NAME" \
+                       | gzip > "$BACKUP_FILE" ); then
+                rm -f "$BACKUP_FILE"
+                echo "ERROR: database backup failed, upgrade aborted" >&2
+                exit 1
+            fi
+            chmod 600 "$BACKUP_FILE"
+        else
+            echo "UPGRADE_BACKUP=false, skipping database backup"
+        fi
+
         export INSTALLED_VERSION
         export NEW_VERSION="$RELEASE_VERSION"
         gosu znuny /usr/local/bin/upgrade.sh

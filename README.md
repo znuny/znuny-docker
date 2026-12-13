@@ -44,6 +44,7 @@ An optional Traefik override (`docker-compose.traefik.yml`) adds TLS termination
 | `docker-specific/apache_starter.sh`  | Apache process supervisor and restart trigger watcher |
 | `docker-specific/install.sh`         | Initial installation script (runs on first start)  |
 | `docker-specific/upgrade.sh`         | Upgrade script (runs when version changes)         |
+| `docker-specific/apache/mpm_prefork.conf` | Apache prefork limits (worker count from environment) |
 
 ### Inside the Daemon Container
 
@@ -79,7 +80,7 @@ Runs at Apache container startup. The httpd container owns the application lifec
 2. Sets file permissions
 3. Detects installation state:
    - **First run** (no `/persistent/version`): runs `install.sh`, writes version file
-   - **Version mismatch**: determines update type (`major`, `minor`, or `patch`), runs `upgrade.sh` with `INSTALLED_VERSION`, `NEW_VERSION`, and `UPDATE_TYPE` exported, writes new version
+   - **Version mismatch**: determines update type (`major`, `minor`, or `patch`), dumps the database to `/persistent/backups` (unless `UPGRADE_BACKUP=false`; a failed dump stops the upgrade), runs `upgrade.sh` with `INSTALLED_VERSION`, `NEW_VERSION`, and `UPDATE_TYPE` exported, writes new version
    - **Same version**: no action
 4. Creates Apache Znuny config symlink if not present
 5. Configures default interface redirect (agent or customer)
@@ -142,6 +143,8 @@ cp .env.example .env
 | `DB_USER_PASS`      | Database user password           |
 | `ZNUNY_ADMIN_PASS`  | Initial Znuny admin password     |
 
+Passwords may contain any character. Docker Compose expands `$` in `.env` values, so put a password that contains `$` in single quotes (`DB_USER_PASS='pa$$word'`).
+
 ### Optional
 
 | Variable               | Default      | Purpose                          |
@@ -156,7 +159,10 @@ cp .env.example .env
 | `ZNUNY_DAEMON_CPUS`   | `2`          | CPU limit for daemon             |
 | `ZNUNY_HTTPD_MEMLIMIT` | `1024m`     | Memory limit for Apache          |
 | `ZNUNY_HTTPD_CPUS`    | `2`          | CPU limit for Apache             |
+| `APACHE_MAX_REQUEST_WORKERS` | `8`    | Maximum Apache worker processes (see [Apache Workers and Memory](#apache-workers-and-memory)) |
+| `APACHE_MAX_CONNECTIONS_PER_CHILD` | `1000` | Connections a worker serves before it is replaced |
 | `ZNUNY_DB_MEMLIMIT`   | `2048m`      | Memory limit for MariaDB         |
+| `UPGRADE_BACKUP`      | `true`       | Dump the database to `/persistent/backups` before an upgrade |
 | `ZNUNY_DB_CPUS`      | `2`          | CPU limit for MariaDB            |
 | `external_port`        | `80`         | Exposed HTTP port on host        |
 | `DEFAULT_INTERFACE`    | `agent`      | Default web interface: `agent` or `customer` |
@@ -244,7 +250,14 @@ docker compose up -d --build
 
 When the httpd container starts, the entrypoint compares the version stored in `/persistent/version` against the version baked into the new image. If they differ, it runs `upgrade.sh` automatically before Apache starts. The daemon container waits for httpd to be healthy, so it only starts after the upgrade completes.
 
-**Back up the database before every upgrade** (see [Database Backup](#database-backup-with-mariadb-dump)). A minor or major upgrade runs the Znuny migration script, which changes the database schema.
+Before the upgrade starts, the entrypoint dumps the database to `/persistent/backups/<DB_NAME>-<old version>-<date>.sql.gz` on the `ZnunyPersistent` volume. If the dump fails, the upgrade does not start. The backups are not removed automatically; delete old ones when you no longer need them:
+
+```bash
+docker compose exec znuny-httpd ls -l /persistent/backups
+docker compose exec znuny-httpd rm /persistent/backups/<file>
+```
+
+To restore one, see [Restoring a Database Backup](#restoring-a-database-backup) and use `gunzip -c <file> |` as input. A minor or major upgrade runs the Znuny migration script, which changes the database schema, so keep the backup until the new version runs as expected. The backup covers the database only; with `ArticleStorageFS`, back up the attachments (`var/article/` on the `ZnunyApp` volume) yourself. Set `UPGRADE_BACKUP=false` to skip the dump, for example for an external database that has its own backups.
 
 Upgrades must not skip a minor version: `upgrade.sh` stops if a minor version lies between the installed and the new version, because only the migration script of the new version is included in the image. Znuny 7.4 was never released, so 7.3.x can be upgraded to 7.5.x directly.
 
@@ -271,6 +284,22 @@ Then pull and restart:
 ```bash
 docker compose pull
 docker compose up -d
+```
+
+### Apache Workers and Memory
+
+Apache runs with the prefork MPM and mod_perl, so every worker process holds its own copy of Znuny, about 80–120 MB. `APACHE_MAX_REQUEST_WORKERS` limits how many run at the same time and has to fit into `ZNUNY_HTTPD_MEMLIMIT`: allow about 120 MB per worker. If the limit is too high, the kernel kills workers when the container reaches its memory limit, and requests become slow or fail.
+
+| `ZNUNY_HTTPD_MEMLIMIT` | `APACHE_MAX_REQUEST_WORKERS` |
+|------------------------|------------------------------|
+| `1024m` (default)      | `8` (default)                |
+| `2048m`                | `16`                         |
+| `4096m`                | `32`                         |
+
+A worker serves up to `APACHE_MAX_CONNECTIONS_PER_CHILD` connections and is then replaced, which keeps a growing worker from using more and more memory. To check the memory use:
+
+```bash
+docker stats --no-stream znuny_httpd
 ```
 
 ### Starting with Traefik (HTTPS)
