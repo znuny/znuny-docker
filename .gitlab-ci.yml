@@ -1,0 +1,7 @@
+include:
+  - project: $INCLUDE_PROJECT
+    file: $INCLUDE_FILE
+
+variables:
+  ZNUNY_VERSION: "7.3.8"
+  BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
